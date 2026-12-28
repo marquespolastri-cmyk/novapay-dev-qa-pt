@@ -5,6 +5,7 @@ MemoryStore: a copy in memory for `novapay dev` and the tests (nothing leaves yo
 """
 import json
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -31,10 +32,41 @@ class MemoryStore:
         self.data = {t: {} for t in TABLES}
         self.receipts = {}
         self.events = []
+        self._lock = threading.Lock()
 
     def put(self, table, item):
         item.setdefault("merchant_id", MERCHANT_ID)
         self.data[table][item["id"]] = json.loads(json.dumps(item))
+
+    def put_new(self, table, item):
+        """Saves the item only if its id is new. Returns True if saved, False if the id was already there."""
+        with self._lock:
+            if item["id"] in self.data[table]:
+                return False
+            item.setdefault("merchant_id", MERCHANT_ID)
+            self.data[table][item["id"]] = json.loads(json.dumps(item))
+            return True
+
+    def add_refunded(self, payment_id, amount_cents, payment_amount_cents):
+        """Adds amount_cents to the payment's refunded_cents, but only if it stays <= what was paid.
+
+        Check and add happen under one lock, so two refunds at once can never pass together.
+        Returns the new refunded_cents (whole cents), or None if it would go over.
+        """
+        with self._lock:
+            p = self.data["payments"][payment_id]
+            limit = p["amount_cents"] - amount_cents
+            if p.get("refunded_cents", 0) > limit:
+                return None
+            p["refunded_cents"] = p.get("refunded_cents", 0) + amount_cents
+            if p["refunded_cents"] == p["amount_cents"]:
+                p["status"] = "refunded"
+            return p["refunded_cents"]
+
+    def update_fields(self, table, key, fields):
+        """Changes only these fields of one item."""
+        with self._lock:
+            self.data[table][key].update(json.loads(json.dumps(fields)))
 
     def get(self, table, key):
         v = self.data[table].get(key)
@@ -77,6 +109,55 @@ class DynamoStore:
     def put(self, table, item):
         item.setdefault("merchant_id", MERCHANT_ID)
         self.table(table).put_item(Item=item)
+
+    def put_new(self, table, item):
+        """Saves the item only if its id is new. Returns True if saved, False if the id was already there."""
+        from botocore.exceptions import ClientError
+        item.setdefault("merchant_id", MERCHANT_ID)
+        try:
+            self.table(table).put_item(Item=item, ConditionExpression="attribute_not_exists(id)")
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
+
+    def add_refunded(self, payment_id, amount_cents, payment_amount_cents):
+        """Adds amount_cents to the payment's refunded_cents in one conditional update.
+
+        DynamoDB checks "refunded_cents <= paid - amount" and adds in the same step, so two refunds
+        at once can never go over what was paid. Returns the new refunded_cents, or None if it would go over.
+        """
+        from botocore.exceptions import ClientError
+        limit = int(payment_amount_cents) - int(amount_cents)
+        if limit < 0:  # more than was paid: refused even when refunded_cents is still missing
+            return None
+        try:
+            r = self.table("payments").update_item(
+                Key={"id": payment_id},
+                UpdateExpression="SET refunded_cents = if_not_exists(refunded_cents, :zero) + :v",
+                ConditionExpression="attribute_not_exists(refunded_cents) OR refunded_cents <= :limit",
+                ExpressionAttributeValues={":zero": 0, ":v": int(amount_cents), ":limit": limit},
+                ReturnValues="UPDATED_NEW")
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return None
+            raise
+        new_refunded = int(r["Attributes"]["refunded_cents"])
+        if new_refunded == int(payment_amount_cents):
+            self.table("payments").update_item(
+                Key={"id": payment_id}, UpdateExpression="SET #s = :refunded",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":refunded": "refunded"})
+        return new_refunded
+
+    def update_fields(self, table, key, fields):
+        """Changes only these fields of one item."""
+        names = {f"#f{i}": k for i, k in enumerate(fields)}
+        values = {f":v{i}": v for i, v in enumerate(fields.values())}
+        sets = ", ".join(f"#f{i} = :v{i}" for i in range(len(fields)))
+        self.table(table).update_item(Key={"id": key}, UpdateExpression="SET " + sets,
+                                      ExpressionAttributeNames=names, ExpressionAttributeValues=values)
 
     def get(self, table, key):
         r = self.table(table).get_item(Key={"id": key})
