@@ -48,3 +48,7 @@ Resumo do `POLICY.md`; ele vale sempre. Se um pedido quebra uma regra: pare, dig
   Arquitetura = Dana Brooks.
 - **Algo errado:** "Access denied" em tudo → pare e avise. Não sabe se é da NovaPay → não é, pergunte.
   Humano travado → lembre que **Esc** para o agente e uma nova sessão no HQ começa do zero.
+- **Ticket primeiro:** Um ticket vai para specs/ antes de qualquer código, e o trabalho está pronto quando todas as checagens Done when estiverem marcadas.
+  Motivo: o ticket escrito diz o que é "pronto" antes de começar, e assim ninguém constrói a coisa errada nem para no meio.
+- **Request id nos reembolsos:** Todo reembolso leva um request id, e o mesmo request id nunca reembolsa duas vezes.
+  Motivo: um clique duplo ou um pedido repetido pela rede não pode devolver o mesmo dinheiro duas vezes (specs/refunds-ticket.md:7, 20-22).

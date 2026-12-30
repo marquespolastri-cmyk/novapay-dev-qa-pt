@@ -110,6 +110,12 @@ def _resp(status, body):
     }
 
 
+_DECLINE_MESSAGES = {
+    "already_refunded": "This payment was already refunded.",
+    "refund_exceeds_remaining": "That is more than what is left to refund on this payment.",
+}
+
+
 class ApiError(Exception):
     def __init__(self, status, code, message):
         super().__init__(message)
@@ -212,28 +218,54 @@ class NovaPay:
                 "card_last4": p["card_last4"], "receipt_url": p["receipt_url"],
                 "status": p["status"]}
 
-    # ---- refunds (full refund only in Module 1)
+    # ---- refunds (partial or full, one request_id = one refund; Issue #112)
     def create_refund(self, body):
         pid = str(body.get("payment_id", ""))
+        request_id = body.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            raise ApiError(400, "request_id_required", "Every refund needs a request_id.")
         p = self.get_payment(pid)
-        if p["status"] == "refunded" or p.get("refunded_cents", 0) >= p["amount_cents"]:
-            raise ApiError(409, "already_refunded", "This payment was already refunded.")
-        now = _now()
-        refund = {"id": _new_id("ref"), "payment_id": pid, "amount_cents": p["amount_cents"],
-                  "created_at": _iso(now), "reason": "requested_by_customer"}
-        self.store.put("refunds", refund)
-        p["status"] = "refunded"
-        p["refunded_cents"] = p["amount_cents"]
-        self.store.put("payments", p)
+        remaining = p["amount_cents"] - p.get("refunded_cents", 0)
+        amount = body.get("amount_cents")
+        if amount is None:
+            amount = remaining  # no amount = refund what is left (the old full refund)
+        elif type(amount) is not int or amount <= 0:  # whole cents only: no bool, float, "3.00", 0 or negative
+            raise ApiError(400, "invalid_amount", "amount_cents must be a whole number of cents above 0.")
+
+        # 1) Reserve the request_id: the refund id comes from it, so a second send finds the first one.
+        rid = "ref_" + request_id
+        refund = {"id": rid, "payment_id": pid, "amount_cents": amount, "request_id": request_id,
+                  "status": "pending", "created_at": _iso(_now()), "reason": "requested_by_customer"}
+        if not self.store.put_new("refunds", refund):
+            existing = self.store.get("refunds", rid)
+            if existing["payment_id"] != pid:
+                raise ApiError(409, "request_id_reused", "This request_id was already used for another payment.")
+            if existing.get("status") == "declined":
+                code = existing.get("decline_code", "refund_declined")
+                raise ApiError(409, code, _DECLINE_MESSAGES.get(code, "This refund was declined."))
+            return existing  # same request sent again: answer with the refund already made
+
+        # 2) Add to refunded_cents only if it stays <= what was paid (checked and added in one step).
+        new_refunded = None
+        if remaining > 0:  # refunded_cents only grows, so remaining <= 0 can never become > 0 again
+            new_refunded = self.store.add_refunded(pid, amount, p["amount_cents"])
+        if new_refunded is None:
+            code = "already_refunded" if remaining <= 0 else "refund_exceeds_remaining"
+            self.store.update_fields("refunds", rid, {"status": "declined", "decline_code": code})
+            raise ApiError(409, code, _DECLINE_MESSAGES[code])
+
+        # 3) Money moved: ledger line for this refund's amount, event, refund marked succeeded.
         self.store.put("ledger", {"id": _new_id("led"), "created_at": refund["created_at"],
-                                  "type": "refund", "payment_id": pid,
-                                  "amount_cents": -p["amount_cents"]})
-        self.store.emit("RefundIssued", {"refund_id": refund["id"], "payment_id": pid,
-                                         "amount_cents": refund["amount_cents"]})
+                                  "type": "refund", "payment_id": pid, "refund_id": rid,
+                                  "amount_cents": -amount})
+        self.store.emit("RefundIssued", {"refund_id": rid, "payment_id": pid, "amount_cents": amount})
+        self.store.update_fields("refunds", rid, {"status": "succeeded"})
+        refund["status"] = "succeeded"
         return refund
 
     def list_refunds(self):
-        r = self.store.recent("refunds", days=30)
+        # Only refunds that moved money. Old refunds (before Issue #112) have no status: they succeeded.
+        r = [x for x in self.store.recent("refunds", days=30) if x.get("status", "succeeded") == "succeeded"]
         r.sort(key=lambda x: x["created_at"], reverse=True)
         return r[:100]
 
