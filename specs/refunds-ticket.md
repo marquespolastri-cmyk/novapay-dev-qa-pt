@@ -43,9 +43,9 @@ $3.00 em reembolsos, e o payout daquela noite fica $3.00 menor.
 - [ ] Um code review conferiu a regra do dinheiro: centavos inteiros em todo lugar, nunca float.
 
 ## Done when (our checks)
-- [ ] Reembolsar 300 de um pagamento de 1059: um reembolso de 300, `refunded_cents` 300, sobram 759.
-- [ ] Reembolsar 800 quando sobram 759: recusado, e `refunded_cents` continua 300.
-- [ ] O mesmo `request_id` com 300 mandado duas vezes: um reembolso só, `refunded_cents` 300, não 600.
-- [ ] 0, -300 ou "3.00": recusado, e nada muda.
-- [ ] Reembolsar 300 e depois 759: o pagamento aparece como `refunded`; mais um reembolso recebe `409`.
-- [ ] Na página `/refunds`, clique duplo em 300: exatamente um reembolso; o dashboard mostra 300 em reembolsos e sobram 759.
+- [x] Reembolsar 300 de um pagamento de 1059: um reembolso de 300, `refunded_cents` 300, sobram 759.
+- [x] Reembolsar 800 quando sobram 759: recusado, e `refunded_cents` continua 300.
+- [x] O mesmo `request_id` com 300 mandado duas vezes: um reembolso só, `refunded_cents` 300, não 600.
+- [x] 0, -300 ou "3.00": recusado, e nada muda.
+- [x] Reembolsar 300 e depois 759: o pagamento aparece como `refunded`; mais um reembolso recebe `409`.
+- [x] Na página `/refunds`, clique duplo em 300: exatamente um reembolso; o dashboard mostra 300 em reembolsos e sobram 759.
