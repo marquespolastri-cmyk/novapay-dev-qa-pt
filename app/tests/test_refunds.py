@@ -115,3 +115,40 @@ def test_two_different_refunds_together_never_exceed_what_was_paid():
     error = next(value for kind, value in results if kind == "error")
     assert isinstance(error, ApiError)
     assert refunded_cents(app, pid) == 600
+
+
+def refund_ledger_lines(app, pid):
+    """The ledger lines of type refund for this payment (MemoryStore keeps them in data["ledger"])."""
+    return [l for l in app.store.data["ledger"].values() if l["type"] == "refund" and l["payment_id"] == pid]
+
+
+@pytest.mark.parametrize("amount, request_id", [(0, "req-zero"), (-300, "req-negative-300"),
+                                                ("3.00", "req-text-3.00")])
+def test_refund_amount_that_is_not_whole_cents_above_zero_is_refused(amount, request_id):
+    # 0, -300 or "3.00": refused with 400 invalid_amount, and nothing changes (refunded_cents stays 0).
+    app, payment = pay_1059()
+    pid = payment["id"]
+    with pytest.raises(ApiError) as refused:
+        app.create_refund({"payment_id": pid, "amount_cents": amount, "request_id": request_id})
+    assert refused.value.status == 400
+    assert refused.value.code == "invalid_amount"
+    p = app.get_payment(pid)
+    assert p.get("refunded_cents", 0) == 0
+    assert p["status"] == payment["status"]
+    assert saved_refunds(app, pid) == []
+    assert refund_ledger_lines(app, pid) == []
+
+
+def test_refund_300_then_759_is_fully_refunded_and_one_more_gets_409():
+    # 300 + 759 = 1059: the payment shows as refunded; one more refund (1 cent) gets 409, refunded_cents stays 1059.
+    app, payment = pay_1059()
+    pid = payment["id"]
+    app.create_refund({"payment_id": pid, "amount_cents": 300, "request_id": "req-first-300"})
+    app.create_refund({"payment_id": pid, "amount_cents": 759, "request_id": "req-then-759"})
+    p = app.get_payment(pid)
+    assert p["status"] == "refunded"
+    assert p["refunded_cents"] == 1059
+    with pytest.raises(ApiError) as refused:
+        app.create_refund({"payment_id": pid, "amount_cents": 1, "request_id": "req-one-more-1"})
+    assert refused.value.status == 409
+    assert refunded_cents(app, pid) == 1059
